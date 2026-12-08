@@ -17,12 +17,12 @@ const api = axios.create({
   headers: { "Content-Type": "application/json" },
 });
 
-// Paystack isn't live yet — members pay by bank transfer and upload proof
-// of payment for a treasurer to confirm.
+// Bank-transfer details, shown when a member pays manually and uploads proof
+// of payment for a treasurer to confirm (online payment is the default when enabled).
 const BANK_DETAILS = {
-  bank: "Wema Bank",
-  accountNumber: "0127436067",
-  accountName: "Power Within Women Empowerment Foundation",
+  bank: "WEMA BANK",
+  accountNumber: "0459961907",
+  accountName: "JERICHO (IBADAN) POWER WITHIN WOMEN COOP INVESTMENT AND CREDIT SOCIETY",
 };
 
 // What a member's deposit is for — "registration" isn't in this list since
@@ -168,7 +168,7 @@ const Dashboard = () => {
   // Forms
   const [depositOpen, setDepositOpen] = useState(false);
   const [depositAmount, setDepositAmount] = useState("");
-  // Paystack isn't live yet, so manual bank transfer is the default.
+  // Manual bank transfer by default; switched to Paystack once the server reports it enabled.
   const [depositMethod, setDepositMethod] = useState("bank_transfer");
   const [depositNote, setDepositNote] = useState("");
   const [depositSubmitting, setDepositSubmitting] = useState(false);
@@ -179,7 +179,9 @@ const Dashboard = () => {
   const [depositPurpose, setDepositPurpose] = useState("shares");
   const [depositPurposeLocked, setDepositPurposeLocked] = useState(false);
 
-  // Paystack-specific state
+  // Paystack-specific state. `paystackEnabled` comes from the server so the
+  // option only shows as available when online payment is actually configured.
+  const [paystackEnabled, setPaystackEnabled] = useState(false);
   const [paystackLoading, setPaystackLoading] = useState(false);
   const [paystackStatus, setPaystackStatus] = useState(""); // "", "polling", "confirming"
   const pollTimeoutRef = useRef(null);
@@ -238,6 +240,22 @@ const Dashboard = () => {
       pollCancelledRef.current = true;
       if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current);
     };
+  }, []);
+
+  // Ask the server whether online payment is configured; if so make it the
+  // default way to pay (bank transfer / cash remain selectable).
+  useEffect(() => {
+    api
+      .get("/payments/config")
+      .then(({ data }) => {
+        if (data?.paystackEnabled) {
+          setPaystackEnabled(true);
+          setDepositMethod("paystack");
+        }
+      })
+      .catch(() => {
+        /* leave online payment off — manual methods still work */
+      });
   }, []);
 
   const fetchProfile = async () => {
@@ -345,6 +363,9 @@ const Dashboard = () => {
 
   const handleDepositSubmit = async (e) => {
     e.preventDefault();
+    // Pressing Enter in the form must follow the online-payment path, not the
+    // manual-deposit one.
+    if (depositMethod === "paystack") return handlePaystackDeposit();
     const amount = parseFloat(depositAmount.replace(/[^0-9.]/g, ""));
     if (!amount || amount <= 0) return showToast("Enter a valid amount");
     if (depositPurpose === "other" && !depositNote.trim()) {
@@ -483,12 +504,14 @@ const Dashboard = () => {
                 onChange={(e) => setDepositMethod(e.target.value)}
                 className="w-full px-4 py-2.5 rounded-xl border border-[#E4E4E4] text-[14px] text-[#111111] focus:outline-none focus:border-[#96158F]"
               >
+                <option value="paystack" disabled={!paystackEnabled}>
+                  {paystackEnabled
+                    ? "Pay online (Card / Bank / USSD)"
+                    : "Pay online (coming soon)"}
+                </option>
                 <option value="bank_transfer">Bank transfer</option>
                 <option value="cash">Cash</option>
                 <option value="other">Other</option>
-                <option value="paystack" disabled>
-                  Pay now via Paystack (coming soon)
-                </option>
               </select>
             </div>
 
@@ -644,50 +667,61 @@ const Dashboard = () => {
     );
   };
 
-  // ── Paystack deposit flow ────────────────────────────────────────────────
+  // ── Paystack (online payment) flow ───────────────────────────────────────
 
-  // Repeatedly checks /payments/verify/:reference until it clears, fails,
-  // or we run out of attempts. Used as a fallback for when Paystack's
-  // onSuccess callback doesn't fire (e.g. popup closed early, flaky network).
+  // Clears the shared deposit form after a successful payment.
+  const resetDepositForm = () => {
+    setDepositOpen(false);
+    setDepositAmount('');
+    setDepositNote('');
+    setReceiptFile(null);
+    setDepositPurpose('shares');
+    setDepositPurposeLocked(false);
+    fetchSavingsBalance();
+    fetchSavingsHistory();
+  };
+
+  // Checks /payments/verify/:reference until the payment clears or definitely
+  // fails. Only used once the checkout popup has closed (or reported success),
+  // for payments that settle a few seconds later (e.g. bank transfer channel).
+  // If the member closes the tab entirely, the server webhook still credits it.
   const pollVerifyDeposit = (reference, { attempts = 6, delayMs = 4000 } = {}) => {
     pollCancelledRef.current = false;
-    setPaystackStatus("polling");
+    setPaystackStatus('polling');
 
     const attempt = async (remaining) => {
-      if (pollCancelledRef.current) return; // a newer flow (or onSuccess) already handled it
+      if (pollCancelledRef.current) return;
 
+      let status;
       try {
         const { data } = await api.get(`/payments/verify/${reference}`);
-        const status = data?.transaction?.status;
+        status = data?.transaction?.status;
+      } catch (err) {
+        // A definite failure comes back as a 400 that still carries the transaction
+        status = err.response?.data?.transaction?.status;
+      }
 
-        if (status === "cleared") {
-          if (pollCancelledRef.current) return;
-          pollCancelledRef.current = true;
-          setPaystackStatus("");
-          showToast("Deposit confirmed!");
-          setDepositOpen(false);
-          setDepositAmount("");
-          setDepositNote("");
-          fetchSavingsBalance();
-          fetchSavingsHistory();
-          return;
-        }
+      if (pollCancelledRef.current) return;
 
-        if (status === "failed") {
-          pollCancelledRef.current = true;
-          setPaystackStatus("");
-          showToast("Payment was not successful");
-          return;
-        }
-        // still pending — fall through to retry
-      } catch {
-        // verify() can 400 while Paystack hasn't settled yet — just retry
+      if (status === 'cleared') {
+        pollCancelledRef.current = true;
+        setPaystackStatus('');
+        showToast('Payment confirmed!');
+        resetDepositForm();
+        return;
+      }
+
+      if (status === 'failed' || status === 'rejected') {
+        pollCancelledRef.current = true;
+        setPaystackStatus('');
+        showToast('Payment was not successful');
+        return;
       }
 
       if (remaining <= 1) {
         pollCancelledRef.current = true;
-        setPaystackStatus("");
-        showToast("Still confirming — check Transaction history shortly");
+        setPaystackStatus('');
+        showToast('Payment not confirmed yet — it will appear in your history once it clears');
         return;
       }
 
@@ -700,61 +734,47 @@ const Dashboard = () => {
   const stopPolling = () => {
     pollCancelledRef.current = true;
     if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current);
-    setPaystackStatus("");
+    setPaystackStatus('');
   };
 
   const handlePaystackDeposit = async () => {
-    const amount = parseFloat(depositAmount.replace(/[^0-9.]/g, ""));
-    if (!amount || amount < 100) return showToast("Enter at least ₦100");
+    const amount = parseFloat(depositAmount.replace(/[^0-9.]/g, ''));
+    if (!amount || amount < 100) return showToast('Enter at least ₦100');
+    if (depositPurpose === 'other' && !depositNote.trim()) {
+      return showToast('Tell us what this payment is for');
+    }
 
     setPaystackLoading(true);
     try {
       // 1. Initialize on the backend — creates a pending Transaction + Paystack session
-      const { data } = await api.post("/payments/initialize-deposit", {
+      const { data } = await api.post('/payments/initialize-deposit', {
         amount,
+        paymentPurpose: depositPurpose,
         note: depositNote || undefined,
       });
 
       const { access_code, reference } = data.data;
 
-      // 2. Resume the Paystack checkout using the access_code from the backend
+      // 2. Open the Paystack checkout using the access_code from the backend
       const popup = new PaystackPop();
       popup.resumeTransaction(access_code, {
-        onSuccess: async () => {
-          // Callback fired — verify immediately and stop any background poll
+        onSuccess: () => {
+          // Checkout reports success — confirm with the server right away,
+          // and keep checking briefly in case it settles a moment later.
           stopPolling();
-          setPaystackStatus("confirming");
-          try {
-            await api.get(`/payments/verify/${reference}`);
-            showToast("Deposit confirmed!");
-            setDepositOpen(false);
-            setDepositAmount("");
-            setDepositNote("");
-            fetchSavingsBalance();
-            fetchSavingsHistory();
-          } catch {
-            showToast("Payment received — confirming, check back shortly");
-          } finally {
-            setPaystackStatus("");
-          }
+          pollVerifyDeposit(reference, { attempts: 6, delayMs: 3000 });
         },
         onCancel: () => {
-          // User closed the popup. They *might* have actually completed payment
-          // right before closing, so give the poll a short window to catch it
-          // rather than assuming it was cancelled.
-          pollVerifyDeposit(reference, { attempts: 4, delayMs: 3000 });
+          // Closed the popup. They may have paid just before closing, so give
+          // the server a short window to confirm rather than assuming cancel.
+          pollVerifyDeposit(reference, { attempts: 3, delayMs: 3000 });
         },
         onError: () => {
-          showToast("Payment could not be completed");
+          showToast('Payment could not be completed');
         },
       });
-
-      // 3. Start a background safety-net poll right away, independent of the
-      // popup callbacks — covers the case where the tab/app is closed or the
-      // callback silently fails to fire even though payment succeeded.
-      pollVerifyDeposit(reference, { attempts: 6, delayMs: 4000 });
     } catch (err) {
-      showToast(err.response?.data?.message || "Could not start payment");
+      showToast(err.response?.data?.message || 'Could not start payment');
     } finally {
       setPaystackLoading(false);
     }
